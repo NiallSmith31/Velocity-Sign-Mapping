@@ -27,6 +27,64 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+
+# Shared trial workspace backed by Supabase. Credentials are stored only in
+# Streamlit Cloud Secrets, never in this source file or GitHub.
+def get_trial_secret(name, default=None):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+def require_trial_access():
+    expected = get_trial_secret("APP_ACCESS_PASSWORD")
+    if not expected:
+        st.error("Trial access is not configured. Add APP_ACCESS_PASSWORD in Streamlit Cloud → Settings → Secrets.")
+        st.stop()
+    if not st.session_state.get("trial_access_granted", False):
+        st.markdown("## Velocity Sign Mapping Studio")
+        st.caption("Private trial workspace")
+        entered = st.text_input("Trial access password", type="password")
+        if st.button("Sign in", type="primary"):
+            if entered and entered == expected:
+                st.session_state["trial_access_granted"] = True
+                st.rerun()
+            else:
+                st.error("Incorrect password.")
+        st.stop()
+
+def supabase_request(method, path, payload=None):
+    base = str(get_trial_secret("SUPABASE_URL", "")).rstrip("/")
+    key = get_trial_secret("SUPABASE_SERVICE_ROLE_KEY", "")
+    if not base or not key:
+        raise RuntimeError("Supabase URL or service-role key is missing from Streamlit Cloud Secrets.")
+    headers = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
+    if method.upper() == "POST":
+        headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
+    response = requests.request(method, f"{base}/rest/v1/{path}", headers=headers, json=payload, timeout=30)
+    response.raise_for_status()
+    return response.json() if response.text.strip() else None
+
+def load_shared_workspace():
+    rows = supabase_request("GET", "velocity_shared_workspace?id=eq.1&select=payload")
+    return (rows[0].get("payload") or {}) if rows else {}
+
+def save_shared_workspace(payload):
+    supabase_request("POST", "velocity_shared_workspace?on_conflict=id", {"id": 1, "payload": payload})
+
+require_trial_access()
+try:
+    if "velocity_shared_loaded" not in st.session_state:
+        shared_workspace = load_shared_workspace()
+        if shared_workspace.get("locations"):
+            st.session_state["velocity_result"] = pd.DataFrame(shared_workspace["locations"])
+        st.session_state["velocity_collection_status"] = shared_workspace.get("collection_status", {})
+        st.session_state["velocity_last_run"] = shared_workspace.get("last_run", "")
+        st.session_state["velocity_shared_loaded"] = True
+except Exception as exc:
+    st.error(f"Could not connect to the shared trial workspace: {exc}")
+    st.stop()
+
 # -----------------------------------------------------------------------------
 # Brand and visual system
 # -----------------------------------------------------------------------------
@@ -47,18 +105,15 @@ def make_collection_key(area, road, what3words):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def load_collection_status():
-    try:
-        if COLLECTION_STATUS_PATH.exists():
-            data = json.loads(COLLECTION_STATUS_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-    except Exception:
-        pass
-    return {}
+    status = st.session_state.get("velocity_collection_status", {})
+    return status if isinstance(status, dict) else {}
 
 def save_collection_status(status):
-    COLLECTION_STATUS_PATH.write_text(
-        json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    clean = status if isinstance(status, dict) else {}
+    st.session_state["velocity_collection_status"] = clean
+    current = st.session_state.get("velocity_result")
+    locations = current.astype(object).where(pd.notna(current), None).to_dict(orient="records") if isinstance(current, pd.DataFrame) else []
+    save_shared_workspace({"locations": locations, "collection_status": clean, "last_run": st.session_state.get("velocity_last_run", "")})
 
 LOGO_PATH = APP_DIR / "assets" / "velocity_logo.webp"
 LOGO_DATA = base64.b64encode(LOGO_PATH.read_bytes()).decode("ascii") if LOGO_PATH.exists() else ""
@@ -534,7 +589,7 @@ with st.sidebar:
 st.markdown(f"""
 <div class="topline">
   <div class="breadcrumb">VELOCITY ROADS GROUP &nbsp; / &nbsp; OPERATIONS TOOLS</div>
-  <div class="local-pill">● PERSONAL LOCAL WORKSPACE</div>
+  <div class="local-pill">● SHARED TRIAL WORKSPACE</div>
 </div>
 <div class="hero"><div class="hero-inner">
   <div class="hero-logo"><img src="data:image/webp;base64,{LOGO_DATA}" alt="Velocity Roads Group logo" /></div>
@@ -694,7 +749,7 @@ elif selected == "Process data":
                     status[str(item["key"])] = item
                     imported += 1
             save_collection_status(status)
-            st.success(f"Imported {imported:,} collected locations. They will now be hidden from newly generated maps on this PC.")
+            st.success(f"Imported {imported:,} collected locations. They will now be hidden from newly generated maps for both trial users.")
         except Exception as exc:
             st.error(f"Could not import collection updates: {exc}")
     st.divider()
@@ -836,13 +891,15 @@ elif selected == "Process data":
                 }
                 run_time = datetime.now().strftime("%d %b %Y, %H:%M")
                 st.session_state["velocity_last_run"] = run_time
+                locations_for_cloud = grouped.astype(object).where(pd.notna(grouped), None).to_dict(orient="records")
+                save_shared_workspace({"locations": locations_for_cloud, "collection_status": load_collection_status(), "last_run": run_time})
                 st.session_state["velocity_history"].insert(0, {
                     "Run": run_time, "Locations": len(grouped), "Areas": grouped["Area"].nunique(),
                     "GPS ready": int(grouped["Latitude"].notna().sum()), "Source": daily_file.name
                 })
                 st.success(f"Generated {len(grouped):,} unique sign locations across {grouped['Area'].nunique():,} areas.")
                 st.info(f"Road name source: {road_col}. Area source: {area_col if area_col != '— Derive from Client Name & Depot —' else area_default or 'Unassigned'}.")
-                st.success("Your mapping run is saved in this open session. Use the Dashboard tab in the left navigation to view the overview.")
+                st.success("Your mapping run is saved to the shared online workspace. Use the Dashboard tab in the left navigation to view the overview.")
         except Exception as exc:
             st.error(f"Could not read the uploaded files: {exc}")
     else:
@@ -969,4 +1026,4 @@ elif selected == "Session history":
     else:
         st.info("No processing runs recorded in this session yet.")
 
-st.markdown('<div class="footer">PERSONAL LOCAL BUILD · Your files are processed by this application on this computer. The Daily Worksite Sheet controls map inclusion; the Collection of Loose Chip remains supplementary. Map tiles are supplied by OpenStreetMap. Processing history is kept only for the current app session.</div>', unsafe_allow_html=True)
+st.markdown('<div class="footer">SHARED TRIAL BUILD · Your files are processed by this application on this computer. The Daily Worksite Sheet controls map inclusion; the Collection of Loose Chip remains supplementary. Map tiles are supplied by OpenStreetMap. Processing history is kept only for the current app session.</div>', unsafe_allow_html=True)
