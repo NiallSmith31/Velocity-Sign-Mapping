@@ -58,7 +58,11 @@ def supabase_request(method, path, payload=None):
     key = get_trial_secret("SUPABASE_SERVICE_ROLE_KEY", "")
     if not base or not key:
         raise RuntimeError("Supabase URL or service-role key is missing from Streamlit Cloud Secrets.")
-    headers = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"apikey": key, "Content-Type": "application/json", "Accept": "application/json"}
+    # Supabase sb_secret_* keys are opaque API keys, not JWTs. Send them
+    # only in apikey; putting one in Authorization: Bearer causes JWT rejection.
+    if not str(key).startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {key}"
     if method.upper() == "POST":
         headers["Prefer"] = "resolution=merge-duplicates,return=minimal"
     response = requests.request(method, f"{base}/rest/v1/{path}", headers=headers, json=payload, timeout=30)
